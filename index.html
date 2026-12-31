@@ -556,8 +556,6 @@ thead th.day-active { box-shadow: 0 0 0 2px currentColor, 0 4px 20px rgba(255,25
   box-shadow: 0 8px 24px rgba(0,0,0,0.35);
 }
 .sync-btn:active { transform: scale(0.97); }
-.sync-btn.export-btn:hover { border-color: #34d399; color: #34d399; box-shadow: 0 6px 20px rgba(52,211,153,0.25); }
-.sync-btn.import-btn:hover { border-color: #60a5fa; color: #60a5fa; box-shadow: 0 6px 20px rgba(96,165,250,0.25); }
 .sync-hint {
   font-size: 10px; color: var(--muted); font-family: 'Space Mono', monospace;
   margin-top: 8px; line-height: 1.7; padding: 8px 12px;
@@ -1939,22 +1937,12 @@ thead th.day-active { box-shadow: 0 0 0 2px currentColor, 0 4px 20px rgba(255,25
 
   <!-- SYNC SECTION -->
   <div class="legend-block">
-    <div class="section-label">Sync Notes — Phone ↔ PC</div>
+    <div class="section-label">Cloud Sync — Phone ↔ PC</div>
     <div class="sync-row" style="margin-bottom:10px">
       <button class="sync-btn" id="cloud-btn-2" onclick="cloudClick()">☁️ Sign in with Google</button>
+      <button class="sync-btn" id="backup-btn" onclick="backupNotes()">💾 Backup</button>
+      <label class="sync-btn">♻️ Restore<input type="file" id="restore-input" accept=".json" onchange="restoreNotes(event)" style="display:none"></label>
       <span class="sync-hint" id="cloud-status" style="margin:0">Cloud sync: loading…</span>
-    </div>
-    <div class="sync-row">
-      <button class="sync-btn export-btn" onclick="exportNotes()">📤 Export Notes</button>
-      <label class="sync-btn import-btn">
-        📥 Import Notes
-        <input type="file" accept=".json" onchange="importNotes(event)" style="display:none">
-      </label>
-    </div>
-    <div class="sync-hint">
-      <b>Manual backup (cloud chara):</b><br>
-      On Phone → Export → share the <code>.json</code> file (WhatsApp, Drive, cable, etc.) → On PC → Import ✓<br>
-      <em>New notes are merged — duplicates are skipped automatically.</em>
     </div>
   </div>
 
@@ -3228,47 +3216,6 @@ function setupKeyboard() {
   });
 }
 // ══════════════════════════════════════════
-// NOTES SYNC — Export & Import (Phone ↔ PC)
-// ══════════════════════════════════════════
-function exportNotes() {
-  const notes = getNotes();
-  if (notes.length === 0) { showToast('No notes to export yet!', 'info'); return; }
-  const blob = new Blob([JSON.stringify(notes, null, 2)], { type: 'application/json' });
-  const url  = URL.createObjectURL(blob);
-  const a    = document.createElement('a');
-  a.href     = url;
-  a.download = 'ME25B_notes_backup.json';
-  a.click();
-  URL.revokeObjectURL(url);
-  showToast(`Exported ${notes.length} notes 📤`, 'success');
-}
-
-function importNotes(event) {
-  const file = event.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    try {
-      const imported = JSON.parse(e.target.result);
-      if (!Array.isArray(imported)) throw new Error('Bad format');
-      const existing   = getNotes();
-      const existingIds = new Set(existing.map(n => n.id));
-      const fresh       = imported.filter(n => !existingIds.has(n.id));
-      saveNotes([...existing, ...fresh]);
-      updateNoteIndicators();
-      const msg = fresh.length > 0
-        ? `Imported ${fresh.length} new notes 📥`
-        : 'All notes already up-to-date ✓';
-      showToast(msg, fresh.length > 0 ? 'success' : 'info');
-    } catch {
-      showToast('Import failed — invalid file!', 'error');
-    }
-  };
-  reader.readAsText(file);
-  event.target.value = ''; // reset so same file can be re-imported
-}
-
-// ══════════════════════════════════════════
 // NOTES SYSTEM
 // ══════════════════════════════════════════
 const NOTES_KEY = 'mecha25_routine_notes';
@@ -3312,6 +3259,33 @@ function refreshNotesUI() {
   if (currentModalCell) renderNotesInModal(currentModalCell.dataset.course, currentModalCell.dataset.day, currentModalCell.dataset.teachers);
 }
 window.addEventListener('storage', e => { if (e.key === NOTES_KEY) refreshNotesUI(); });
+
+// File backup: cloud sync also copies deletes, so this is the way back
+function backupNotes() {
+  const notes = getNotes();
+  if (!notes.length) { showToast('Backup korar moto kono note nai', 'info'); return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(notes, null, 2)], { type: 'application/json' }));
+  a.download = 'ME25B_notes_backup_' + ymd(new Date()) + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  showToast(notes.length + ' ta note backup hoise 💾', 'success');
+}
+// Restore adds back whatever is missing; notes you still have are left as they are
+function restoreNotes(event) {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  file.text().then(text => {
+    const data = JSON.parse(text);
+    if (!Array.isArray(data)) throw new Error('Bad format');
+    const have = getNotes();
+    const ids = new Set(have.map(n => n.id));
+    const missing = data.filter(n => n && n.id && n.courseKey && !ids.has(n.id));
+    if (missing.length) { saveNotes([...have, ...missing]); refreshNotesUI(); }
+    showToast(missing.length ? missing.length + ' ta note ferot ashse ♻️' : 'Shob note agei ache', missing.length ? 'success' : 'info');
+  }).catch(() => showToast('Restore fail, file ta thik na', 'error'));
+}
 
 // Replaced by the Firebase block below once it loads
 let cloudClick = () => showToast('Cloud sync ekhono load hoyni. Net check koro', 'info');
@@ -3847,10 +3821,10 @@ function updateNoteIndicators() {
 <script type="module">
 // 👇 Firebase console theke tomar config ekhane paste koro
 const firebaseConfig = {
-  apiKey:     'PASTE_API_KEY',
-  authDomain: 'PASTE_PROJECT_ID.firebaseapp.com',
-  projectId:  'PASTE_PROJECT_ID',
-  appId:      'PASTE_APP_ID',
+  apiKey:     'AIzaSyBcjvr_-3AmsK4X-RJUpa3PsjGpjlVHkqY',
+  authDomain: 'class-routine-17f68.firebaseapp.com',
+  projectId:  'class-routine-17f68',
+  appId:      '1:313414853232:web:be1020632981723f570ab5',
 };
 
 const VER = 'https://www.gstatic.com/firebasejs/13.5.1/';
