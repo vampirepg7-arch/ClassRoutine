@@ -2,6 +2,8 @@
 <!--
   ME25B_Routine_v3_CT-Deadlines.html  ·  Section B (FS 203)  ·  routine effective 10 Oct 2026
   START FURTHER CUSTOMIZATION FROM THIS FILE.
+  v4 (31 Dec 2026): Firebase cloud sync (Google sign-in, one Firestore doc per note, newest edit wins,
+     deletes sync too). Paste your config in the last <script> block.
   v3 (26 Nov 2026): week navigator with dates, CT/Quiz shown only on its own class, deadline chips on the due-day class,
      minimal hover card + day card, due strip, pending filter, keyboard flow (Enter/N/Alt+1-8/C/P//), quick CT with
      month calendar, done tick, marks log, daily briefing + tab count, off-day (Thu/Fri) handling, scrollbar fix.
@@ -1550,6 +1552,7 @@ thead th.day-active { box-shadow: 0 0 0 2px currentColor, 0 4px 20px rgba(255,25
     <div class="ct-today-pill" id="ct-today-pill" style="display:none"></div>
   </div>
   <div class="top-bar-right">
+    <button class="icon-btn" id="cloud-btn" title="Cloud sync" aria-label="Cloud sync" onclick="cloudClick()">☁️</button>
     <button class="icon-btn" id="theme-btn" title="Toggle light/dark mode">🌙</button>
     <button class="icon-btn" title="Print / Save as PDF" onclick="window.print()">🖨️</button>
   </div>
@@ -1937,6 +1940,10 @@ thead th.day-active { box-shadow: 0 0 0 2px currentColor, 0 4px 20px rgba(255,25
   <!-- SYNC SECTION -->
   <div class="legend-block">
     <div class="section-label">Sync Notes — Phone ↔ PC</div>
+    <div class="sync-row" style="margin-bottom:10px">
+      <button class="sync-btn" id="cloud-btn-2" onclick="cloudClick()">☁️ Sign in with Google</button>
+      <span class="sync-hint" id="cloud-status" style="margin:0">Cloud sync: loading…</span>
+    </div>
     <div class="sync-row">
       <button class="sync-btn export-btn" onclick="exportNotes()">📤 Export Notes</button>
       <label class="sync-btn import-btn">
@@ -1945,7 +1952,7 @@ thead th.day-active { box-shadow: 0 0 0 2px currentColor, 0 4px 20px rgba(255,25
       </label>
     </div>
     <div class="sync-hint">
-      <b>How to sync manually:</b><br>
+      <b>Manual backup (cloud chara):</b><br>
       On Phone → Export → share the <code>.json</code> file (WhatsApp, Drive, cable, etc.) → On PC → Import ✓<br>
       <em>New notes are merged — duplicates are skipped automatically.</em>
     </div>
@@ -3272,9 +3279,42 @@ function getNotes() {
   try { return JSON.parse(localStorage.getItem(NOTES_KEY) || '[]'); }
   catch { return []; }
 }
-function saveNotes(notes) {
-  localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
+// Sync bookkeeping: every change gets updatedAt, every delete is remembered
+const DELETED_KEY = 'mecha25_routine_deleted';
+function stampOf(n) { return Math.floor(n.updatedAt || n.createdAt || 0); }
+function getDeleted() {
+  try { return JSON.parse(localStorage.getItem(DELETED_KEY) || '{}'); }
+  catch { return {}; }
 }
+function writeLocal(notes, deleted) {
+  localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
+  localStorage.setItem(DELETED_KEY, JSON.stringify(deleted));
+}
+function saveNotes(notes) {
+  const before = new Map(getNotes().map(n => [n.id, n]));
+  const deleted = getDeleted();
+  const now = Date.now();
+  const next = notes.map(n => {
+    const old = before.get(n.id);
+    if (old && JSON.stringify(old) === JSON.stringify(n)) return old;
+    const prev = old ? stampOf(old) : (deleted[n.id] || 0);
+    delete deleted[n.id];
+    return { ...n, updatedAt: Math.max(now, prev + 1) };
+  });
+  const keep = new Set(next.map(n => n.id));
+  before.forEach((old, id) => { if (!keep.has(id)) deleted[id] = Math.max(now, stampOf(old) + 1); });
+  writeLocal(next, deleted);
+  window.dispatchEvent(new Event('notes-changed'));
+}
+// Redraw after notes arrive from another device or tab
+function refreshNotesUI() {
+  updateNoteIndicators();
+  if (currentModalCell) renderNotesInModal(currentModalCell.dataset.course, currentModalCell.dataset.day, currentModalCell.dataset.teachers);
+}
+window.addEventListener('storage', e => { if (e.key === NOTES_KEY) refreshNotesUI(); });
+
+// Replaced by the Firebase block below once it loads
+let cloudClick = () => showToast('Cloud sync ekhono load hoyni. Net check koro', 'info');
 
 function fmtCreated(ts) {
   if (!ts) return '';
@@ -3801,5 +3841,112 @@ function updateNoteIndicators() {
   renderCalendarLayer();
 }
 
+</script>
+
+<!-- ══ FIREBASE CLOUD SYNC ══ -->
+<script type="module">
+// 👇 Firebase console theke tomar config ekhane paste koro
+const firebaseConfig = {
+  apiKey:     'PASTE_API_KEY',
+  authDomain: 'PASTE_PROJECT_ID.firebaseapp.com',
+  projectId:  'PASTE_PROJECT_ID',
+  appId:      'PASTE_APP_ID',
+};
+
+const VER = 'https://www.gstatic.com/firebasejs/13.5.1/';
+const UID_KEY = 'mecha25_sync_uid';
+const statusEl = document.getElementById('cloud-status');
+const topBtn   = document.getElementById('cloud-btn');
+const sideBtn  = document.getElementById('cloud-btn-2');
+const setStatus = (text, icon = '☁️') => { statusEl.textContent = 'Cloud sync: ' + text; topBtn.textContent = icon; topBtn.title = 'Cloud sync: ' + text; };
+
+async function start() {
+  if (firebaseConfig.apiKey.startsWith('PASTE')) {
+    setStatus('config bosano hoyni');
+    cloudClick = () => showToast('Age file e Firebase config paste koro', 'info');
+    return;
+  }
+  const [{ initializeApp }, A, F] = await Promise.all(
+    ['firebase-app.js', 'firebase-auth.js', 'firebase-firestore.js'].map(f => import(VER + f)));
+  const app  = initializeApp(firebaseConfig);
+  const auth = A.getAuth(app);
+  const db   = F.getFirestore(app);
+
+  let user = null, remote = null, stop = null;
+  const tried = new Set();                       // never re-send a rejected version in a loop
+
+  function push(id, v) {
+    const key = id + '@' + v.at;
+    if (tried.has(key)) return;
+    tried.add(key);
+    const data = v.note ? { updatedAt: v.at, deleted: false, note: JSON.parse(JSON.stringify(v.note)) }
+                        : { updatedAt: v.at, deleted: true };
+    F.setDoc(F.doc(db, 'users', user.uid, 'notes', id), data).catch(err => {
+      console.error('sync write failed', err);
+      setStatus('upload fail (' + err.code + ')', '⚠️');
+    });
+  }
+
+  // Compare this device with the cloud, note by note: newest wins
+  function merge() {
+    if (!user || !remote) return;
+    const local = new Map(getNotes().map(n => [n.id, n]));
+    const dead  = getDeleted();
+    const notes = [], deleted = {}, uploads = [];
+    new Set([...local.keys(), ...Object.keys(dead), ...remote.keys()]).forEach(id => {
+      const l = local.get(id), r = remote.get(id);
+      const mine   = l ? { at: stampOf(l), note: l } : (id in dead ? { at: dead[id], note: null } : null);
+      const theirs = r ? { at: r.updatedAt, note: r.deleted ? null : r.note } : null;
+      const mineWins = !theirs || (mine && mine.at > theirs.at);
+      const win = mineWins ? mine : theirs;
+      if (mineWins) uploads.push([id, win]);
+      if (win.note) notes.push(win.note); else deleted[id] = win.at;
+    });
+    notes.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const sig = list => JSON.stringify(list.map(n => [n.id, stampOf(n)]).sort());
+    const changed = sig(notes) !== sig([...local.values()]);
+    writeLocal(notes, deleted);
+    if (changed) refreshNotesUI();
+    uploads.forEach(([id, v]) => push(id, v));
+  }
+  window.addEventListener('notes-changed', merge);
+
+  A.onAuthStateChanged(auth, u => {
+    if (stop) { stop(); stop = null; }
+    user = null; remote = null; tried.clear();
+    sideBtn.textContent = u ? '🚪 Sign out' : '☁️ Sign in with Google';
+    if (!u) { setStatus('off (sign in koro)'); return; }
+
+    const last = localStorage.getItem(UID_KEY);
+    if (last && last !== u.uid && !confirm('Ei device er notes onno account er. ' + u.email + ' er sathe merge korbo?')) {
+      A.signOut(auth); return;
+    }
+    localStorage.setItem(UID_KEY, u.uid);
+    if (!localStorage.getItem('mecha25_notes_presync'))           // one safety copy before the first merge
+      localStorage.setItem('mecha25_notes_presync', JSON.stringify(getNotes()));
+
+    user = u;
+    setStatus('connecting…', '⏳');
+    stop = F.onSnapshot(F.collection(db, 'users', u.uid, 'notes'), { includeMetadataChanges: true }, snap => {
+      if (snap.metadata.fromCache) { setStatus('offline, net ele sync hobe', '📴'); return; }
+      remote = new Map(snap.docs.map(d => [d.id, d.data()]));
+      setStatus(snap.metadata.hasPendingWrites ? 'saving…' : 'synced ✓ ' + u.email, snap.metadata.hasPendingWrites ? '⏳' : '✅');
+      merge();
+    }, err => { console.error(err); setStatus('error (' + err.code + ')', '⚠️'); });
+  });
+
+  cloudClick = () => {
+    if (auth.currentUser) {
+      if (confirm('Sign out korbo? Notes ei device e thekei jabe.')) A.signOut(auth);
+      return;
+    }
+    A.signInWithPopup(auth, new A.GoogleAuthProvider()).catch(err => {
+      console.error(err);
+      showToast('Sign in fail: ' + err.code, 'error', 6000);
+    });
+  };
+}
+
+start().catch(err => { console.error(err); setStatus('load hoyni, net check kore reload dao', '⚠️'); });
 </script>
 </html>
